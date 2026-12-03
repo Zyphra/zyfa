@@ -77,7 +77,7 @@ out = flash_attn_func(q8, k8, v8, causal=True, q_descale=q_s, k_descale=k_s, v_d
 |---|---|
 | GPU | MI355X (gfx950) |
 | Attention | causal forward pass, with seqlen_q = seqlen_k |
-| Head dimensions (d_qk of q and k, d_v of v) | d_qk = d_v = 128, or d_qk = 192 with d_v = 128 (the per-head form of multi-head latent attention that prefill uses) |
+| Head dimensions (d_qk of q and k, d_v of v) | d_qk = d_v = 64 or 128, d_qk = d_v = 256 for FP8, or d_qk = 192 with d_v = 128 (the per-head form of multi-head latent attention that prefill uses) |
 | Heads | multi-head (MHA), grouped-query (GQA), and multi-query (MQA) attention, with nheads a multiple of nheads_k |
 | Layouts | (batch, seqlen, heads, head_dim), or (batch, heads, seqlen, head_dim) with `layout="bhsd"` |
 | Inputs | BF16, or FP8 e4m3 (`torch.float8_e4m3fn`, with 4 exponent and 3 mantissa bits) with one descale per tensor |

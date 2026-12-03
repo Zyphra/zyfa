@@ -13,6 +13,7 @@ FP8 gain over AITER is smaller (see the README).
 """
 import argparse
 import os
+import sys
 import time
 
 os.environ.setdefault("KINETO_LOG_LEVEL", "5")   # quiet torch.profiler
@@ -46,7 +47,8 @@ def kernel_time(fn, warmup, iters):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--dtype", choices=["bf16", "fp8"], default="bf16")
-    p.add_argument("--dims", type=int, choices=[128, 192], default=128, help="d_qk (d_v is always 128)")
+    p.add_argument("--dims", type=int, choices=[64, 128, 192, 256], default=128,
+                   help="d_qk. d_v equals d_qk, except 192 which uses d_v=128")
     p.add_argument("--seqlens", type=int, nargs="+", default=[1024, 2048, 4096, 8192, 16384, 32768])
     p.add_argument("--batch", type=int, default=1)
     p.add_argument("--heads", type=int, default=0, help="query heads, 0 = max(32, 262144 / seqlen)")
@@ -56,11 +58,14 @@ def main():
     p.add_argument("--cooldown", type=float, default=5.0, help="seconds idle before each seqlen >= 16K")
     p.add_argument("--sdpa", action="store_true", help="also time torch SDPA (BF16, d=128)")
     a = p.parse_args()
+    if a.dims == 256 and a.dtype != "fp8":
+        sys.exit("d=256 is implemented for FP8 only")
     with profile(activities=[ProfilerActivity.CUDA]):   # a process's first profiler session reads kernels ~15% slow
         torch.ones(1, device="cuda").add_(1)
         torch.cuda.synchronize()
 
-    dqk, dv = a.dims, 128
+    dqk = a.dims
+    dv = 128 if dqk == 192 else dqk
     sdpa = a.sdpa and a.dtype == "bf16" and dqk == dv
     cols = ["zyfa", "aiter"] + (["sdpa"] if sdpa else [])
     print(f"{'seqlen':>7} {'heads':>6} " + " ".join(f"{c:>8}" for c in cols) + "  TF/s")
