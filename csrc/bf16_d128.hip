@@ -477,9 +477,15 @@ __global__ void attend_ker(const attn_globals<D, Bshd> g) {
     shared_allocator al((int*)&__shm[0]);
     st_bf<KV_BLOCK_SIZE, D, st_32x32_s> (&k_smem)[2] = al.allocate<st_bf<KV_BLOCK_SIZE, D, st_32x32_s>, 2>();
     st_bf<KV_BLOCK_SIZE, D, st_8x32_s> (&v_smem)[2] = al.allocate<st_bf<KV_BLOCK_SIZE, D, st_8x32_s>, 2>();
-    st_bf<Q_BLOCK_SIZE, D, st_32x32_s> (&o_stage)[NUM_WARPS] =
-        al.allocate<st_bf<Q_BLOCK_SIZE, D, st_32x32_s>, NUM_WARPS>();
-    static_assert(D != 128 || sizeof(st_bf<Q_BLOCK_SIZE, D, st_32x32_s>) == 8192, "8 KB per wave");
+    // The deferred LDS epilogue is the d=128 schedule. d=64 and d=256 store O directly, and d=256 does not fit
+    // the staging buffer in the 160 KB shared-memory budget next to the K and V tiles.
+    uint32_t o_stage_base = 0;
+    if constexpr (D == 128) {
+        st_bf<Q_BLOCK_SIZE, D, st_32x32_s> (&o_stage)[NUM_WARPS] =
+            al.allocate<st_bf<Q_BLOCK_SIZE, D, st_32x32_s>, NUM_WARPS>();
+        static_assert(sizeof(st_bf<Q_BLOCK_SIZE, D, st_32x32_s>) == 8192, "8 KB per wave");
+        o_stage_base = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&o_stage[0].data[0]));
+    }
 
     const int H = g.Qg.rows();
     const int H_KV = g.Kg.rows();
@@ -536,8 +542,7 @@ __global__ void attend_ker(const attn_globals<D, Bshd> g) {
     // Deferred O / LSE stores of the previous pass (D = 128).
     int ost_pend = 0, ost_b = 0, ost_t = 0, ost_h = 0;
     typename attn_tile<D, float, col_l, rt_32x32_s>::row_vec ost_lse;
-    const uint32_t ost_stage =
-        static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&o_stage[0].data[0])) + 8192u * warpid();
+    const uint32_t ost_stage = o_stage_base + 8192u * warpid();
     // Persistent grid: each workgroup walks jobs after the prologue.
     for (int job = (int)blockIdx.x; job < n_jobs; job += stride) {
         if (job != (int)blockIdx.x) {
@@ -1057,12 +1062,11 @@ void dispatch_micro(attn_globals<D, Bshd> g) {
     hipLaunchKernelGGL((attend_ker<D, Bshd>), dim3(g.grid()), dim3(g.block()), mem_size, g.stream, g);
 }
 
-namespace fmha_bf16_d128 {
-
 constexpr float L2E = 1.4426950408889634f;
 
-std::vector<torch::Tensor> forward(torch::Tensor q, torch::Tensor k, torch::Tensor v, double scale, bool causal,
-                                   bool return_lse, bool bshd) {
+template <int HD>
+std::vector<torch::Tensor> bf16_square_forward(torch::Tensor q, torch::Tensor k, torch::Tensor v, double scale,
+                                               bool causal, bool return_lse, bool bshd) {
     TORCH_CHECK(causal, "fmha_bf16 is causal-only");
     TORCH_CHECK(q.is_cuda() && k.is_cuda() && v.is_cuda());
     TORCH_CHECK(k.device() == q.device() && v.device() == q.device(), "q, k, v must be on the same device");
@@ -1081,7 +1085,7 @@ std::vector<torch::Tensor> forward(torch::Tensor q, torch::Tensor k, torch::Tens
     const int M = bshd ? q.size(1) : q.size(2);
     const int Hkv = bshd ? k.size(2) : k.size(1);
     const int N = bshd ? k.size(1) : k.size(2);
-    TORCH_CHECK(D == 128 && Dv == 128 && M % 256 == 0 && N % 64 == 0 && (N >= 256 || N == 0));
+    TORCH_CHECK(D == HD && Dv == HD && M % 256 == 0 && N % 64 == 0 && (N >= 256 || N == 0));
     TORCH_CHECK(M == N, "fmha_bf16 needs equal query and key lengths, got M=", M, " N=", N);
     TORCH_CHECK(Hkv > 0 && Hq % Hkv == 0 && k.size(3) == D && q.size(0) == k.size(0) && q.size(0) == v.size(0));
     if (bshd) {
@@ -1095,7 +1099,8 @@ std::vector<torch::Tensor> forward(torch::Tensor q, torch::Tensor k, torch::Tens
     if (B == 0 || Hq == 0 || M == 0)
         return return_lse ? std::vector<torch::Tensor>{O, Lse.reshape({B * Hq, M})} : std::vector<torch::Tensor>{O};
     const int numQ = (M / Q_BLOCK_SIZE + NUM_WARPS - 1) / NUM_WARPS;
-    const int nq_map = (numQ + 1) / 2;
+    // pair = 1 pairs two Q blocks per job for D >= 128. D = 64 runs one Q block per job.
+    const int nq_map = (HD >= 128) ? (numQ + 1) / 2 : numQ;
     const bool split = fmha_split_batch(B, nq_map, Hq, fmha_num_xcds(), M);
     const int batches = split ? B : 1;
     const int B_launch = split ? 1 : B;
@@ -1103,7 +1108,7 @@ std::vector<torch::Tensor> forward(torch::Tensor q, torch::Tensor k, torch::Tens
     const size_t kv_batch = (size_t)N * Hkv * D;
     // The kernel scales the row max of the raw scores, so scale >= 0. c = scale * log2(e) is kept >= FLT_MIN: a zero
     // or denormal c flushes to 0 on the GPU and masked -inf * 0 is NaN.
-    TORCH_CHECK(scale >= 0, "fmha_bf16 d128 needs scale >= 0");
+    TORCH_CHECK(scale >= 0, "fmha_bf16 needs scale >= 0");
     const float sc_raw = (float)scale * L2E;
     const float sc = sc_raw < 1.17549435e-38f ? 1.17549435e-38f : sc_raw;
     auto launch = [&](auto bshd_tag) {
@@ -1115,7 +1120,7 @@ std::vector<torch::Tensor> forward(torch::Tensor q, torch::Tensor k, torch::Tens
             auto *kp = reinterpret_cast<bf16 *>(reinterpret_cast<uint8_t *>(k.data_ptr()) + kvoff);
             auto *vp = reinterpret_cast<bf16 *>(reinterpret_cast<uint8_t *>(v.data_ptr()) + kvoff);
             auto *op = reinterpret_cast<bf16 *>(reinterpret_cast<uint8_t *>(O.data_ptr()) + qoff);
-            attn_globals<128, Bshd> g{
+            attn_globals<HD, Bshd> g{
                 gl_view<bf16, Bshd>(qp, B_launch, M, Hq, D),
                 gl_view<bf16, Bshd>(kp, B_launch, N, Hkv, D),
                 gl_view<bf16, Bshd>(vp, B_launch, N, Hkv, Dv),
@@ -1127,9 +1132,9 @@ std::vector<torch::Tensor> forward(torch::Tensor q, torch::Tensor k, torch::Tens
                 8,
                 sc,
             };
-            dispatch_micro<128, Bshd>(g);
+            dispatch_micro<HD, Bshd>(g);
             const hipError_t err = hipGetLastError();
-            TORCH_CHECK(err == hipSuccess, "fmha_bf16_d128 launch: ", hipGetErrorString(err));
+            TORCH_CHECK(err == hipSuccess, "fmha_bf16 launch: ", hipGetErrorString(err));
         }
     };
     if (bshd)
@@ -1141,4 +1146,17 @@ std::vector<torch::Tensor> forward(torch::Tensor q, torch::Tensor k, torch::Tens
     return {O};
 }
 
+namespace fmha_bf16_d64 {
+std::vector<torch::Tensor> forward(torch::Tensor q, torch::Tensor k, torch::Tensor v, double scale, bool causal,
+                                   bool return_lse, bool bshd) {
+    return bf16_square_forward<64>(q, k, v, scale, causal, return_lse, bshd);
+}
+} // namespace fmha_bf16_d64
+
+namespace fmha_bf16_d128 {
+std::vector<torch::Tensor> forward(torch::Tensor q, torch::Tensor k, torch::Tensor v, double scale, bool causal,
+                                   bool return_lse, bool bshd) {
+    return bf16_square_forward<128>(q, k, v, scale, causal, return_lse, bshd);
+}
 } // namespace fmha_bf16_d128
+
