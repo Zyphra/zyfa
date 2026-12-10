@@ -237,14 +237,76 @@ def test_opcheck():
                           test_utils="test_faketensor")   # opcheck's schema check multiplies inputs, which float8 lacks
 
 
+def reference_grads(q, k, v, dout, scale, dlse=None):
+    """fp64 gradients of reference(), BHSD."""
+    q, k, v = (x.detach().double().requires_grad_() for x in (q, k, v))
+    out, lse = reference(q, k, v, scale)
+    grads = [dout.double()] + ([dlse.double()] if dlse is not None else [])
+    return torch.autograd.grad([out, lse][:len(grads)], (q, k, v), grads)
+
+
+def run_grads(q, k, v, dout, layout, dlse=None, compiled=False):
+    t = (lambda x: x.transpose(1, 2).contiguous()) if layout == "bshd" else (lambda x: x)
+    qi, ki, vi = (t(x).requires_grad_() for x in (q, k, v))
+    f = lambda q, k, v: flash_attn_func(q, k, v, causal=True, layout=layout, return_lse=True)
+    out, lse = (torch.compile(f, fullgraph=True) if compiled else f)(qi, ki, vi)
+    outs, grads = [out], [t(dout)]
+    if dlse is not None:
+        outs.append(lse)
+        grads.append(dlse)
+    return tuple(t(g) for g in torch.autograd.grad(outs, (qi, ki, vi), grads))
+
+
+@pytest.mark.parametrize("dims", DIMS)
+@pytest.mark.parametrize("heads", HEADS)
+@pytest.mark.parametrize("layout", ["bshd", "bhsd"])
+@pytest.mark.parametrize("b,s", [(1, 256), (2, 1024), (1, 1000)])
+def test_bf16_backward(dims, heads, layout, b, s):
+    q, k, v = (x.bfloat16() for x in inputs(b, *heads, s, *dims))
+    dout = torch.randn(b, heads[0], s, dims[1], device="cuda").bfloat16()
+    grads = run_grads(q, k, v, dout, layout)
+    for g, r, x in zip(grads, reference_grads(q, k, v, dout, 1 / math.sqrt(dims[0])), (q, k, v)):
+        assert g.dtype == torch.bfloat16 and g.shape == x.shape
+        assert rel_rms(g, r) < 1e-2
+
+
+def test_bf16_backward_lse_grad():
+    q, k, v = (x.bfloat16() for x in inputs(1, 8, 2, 512, 128, 128))
+    dout = torch.randn(1, 8, 512, 128, device="cuda").bfloat16()
+    dlse = torch.randn(1, 8, 512, device="cuda")
+    grads = run_grads(q, k, v, dout, "bhsd", dlse=dlse)
+    for g, r in zip(grads, reference_grads(q, k, v, dout, 1 / math.sqrt(128), dlse)):
+        assert rel_rms(g, r) < 1e-2
+
+
+@pytest.mark.parametrize("dims", DIMS)
+def test_bf16_backward_deterministic(dims):
+    q, k, v = (x.bfloat16() for x in inputs(1, 8, 2, 4096, *dims))
+    dout = torch.randn(1, 8, 4096, dims[1], device="cuda").bfloat16()
+    a, b = run_grads(q, k, v, dout, "bshd"), run_grads(q, k, v, dout, "bshd")
+    assert all(torch.equal(bits(x), bits(y)) for x, y in zip(a, b))
+
+
+def test_bf16_backward_compiled():
+    q, k, v = (x.bfloat16() for x in inputs(1, 8, 2, 1000, 128, 128))
+    dout = torch.randn(1, 8, 1000, 128, device="cuda").bfloat16()
+    a, b = run_grads(q, k, v, dout, "bshd"), run_grads(q, k, v, dout, "bshd", compiled=True)
+    assert all(torch.equal(bits(x), bits(y)) for x, y in zip(a, b))
+
+
+def test_bwd_opcheck():
+    q, k, v = (x.bfloat16().transpose(1, 2).contiguous() for x in inputs(1, 4, 2, 256, 128, 128))
+    out, lse = torch.ops.zyfa.fwd(q, k, v, 0.088, 1.0, True, True, None, None, None)
+    dout = torch.randn_like(out)
+    torch.library.opcheck(torch.ops.zyfa.bwd.default, (dout, q, k, v, out, lse, None, 0.088, True))
+
+
 @pytest.mark.parametrize("compiled", [False, True])
-def test_forward_with_grad_backward_raises(compiled):
+def test_fp8_backward_raises(compiled):
     q, k, v = (x.bfloat16().requires_grad_() for x in inputs(1, 8, 2, 512, 128, 128))
-    f = lambda q, k, v: flash_attn_func(q, k, v, causal=True, layout="bhsd")
+    f = lambda q, k, v: flash_attn_func(q.to(FP8), k.to(FP8), v.to(FP8), causal=True, layout="bhsd")
     out = (torch.compile(f, fullgraph=True) if compiled else f)(q, k, v)
-    with torch.no_grad():
-        ref = f(q, k, v)
-    assert out.requires_grad and torch.equal(bits(out.detach()), bits(ref))
+    assert out.requires_grad
     with pytest.raises(NotImplementedError):
         out.sum().backward()
 

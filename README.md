@@ -66,8 +66,8 @@ out = flash_attn_func(q8, k8, v8, causal=True, q_descale=q_s, k_descale=k_s, v_d
 - Any sequence length works. A length that is not a multiple of 256 is padded with zeros up to the next multiple of
   256, which gives the exact result for causal attention (no real query can see the padded keys) but copies q, k,
   and v.
-- The kernels are registered as the custom operator `torch.ops.zyfa.fwd`, so `torch.compile` traces through them,
-  and calls can be captured in CUDA graphs. Run each new FP8 shape once before capturing it, because the first call
+- The kernels are registered as the custom operators `torch.ops.zyfa.fwd` and `torch.ops.zyfa.bwd`, so
+  `torch.compile` traces through them, and calls can be captured in CUDA graphs. Run each new FP8 shape once before capturing it, because the first call
   for a shape builds a job table (the list of work items of the kernel) on the host and copies it to the GPU, which a
   graph capture cannot record.
 
@@ -76,7 +76,7 @@ out = flash_attn_func(q8, k8, v8, causal=True, q_descale=q_s, k_descale=k_s, v_d
 | | |
 |---|---|
 | GPU | MI355X (gfx950) |
-| Attention | causal forward pass, with seqlen_q = seqlen_k |
+| Attention | causal forward pass, and the backward pass for BF16 inputs, with seqlen_q = seqlen_k |
 | Head dimensions (d_qk of q and k, d_v of v) | d_qk = d_v = 128, or d_qk = 192 with d_v = 128 (the per-head form of multi-head latent attention that prefill uses) |
 | Heads | multi-head (MHA), grouped-query (GQA), and multi-query (MQA) attention, with nheads a multiple of nheads_k |
 | Layouts | (batch, seqlen, heads, head_dim), or (batch, heads, seqlen, head_dim) with `layout="bhsd"` |
@@ -85,7 +85,7 @@ out = flash_attn_func(q8, k8, v8, causal=True, q_descale=q_s, k_descale=k_s, v_d
 | Batches | sequences of equal length |
 
 Not supported are decoding and KV caches, paged KV, batches of sequences with unequal lengths, non-causal masks and
-sliding windows, dropout, softcap, ALiBi, FP16 inputs, per-head FP8 descales, and the backward pass.
+sliding windows, dropout, softcap, ALiBi, FP16 inputs, per-head FP8 descales, and the backward pass for FP8 inputs.
 
 ### Differences from flash-attn
 
@@ -95,9 +95,24 @@ sliding windows, dropout, softcap, ALiBi, FP16 inputs, per-head FP8 descales, an
   flash-attn 3's order (q, k, v, softmax_scale, causal) raises a `TypeError`, so pass those arguments by keyword.
 - `return_attn_probs=True` returns (out, lse, None). flash-attn 2 returns an empty tensor in the last place, and
   flash-attn 3 returns (out, lse), which is what `return_lse=True` gives here.
-- There is no backward pass. Inputs that require gradients still run forward, eagerly or under `torch.compile`, and
-  calling backward raises an error.
+- BF16 calls are differentiable (see [Backward pass](#backward-pass)). FP8 calls have no backward pass: inputs that
+  require gradients still run forward, eagerly or under `torch.compile`, and calling backward raises an error.
 - Non-contiguous inputs, including the slices of packed qkv and kv tensors, are copied before the kernel runs.
+
+### Backward pass
+
+BF16 calls support autograd, for both head dimension pairs, MHA, GQA, and MQA, and both layouts. When an input
+requires gradients, the forward also computes the log-sum-exp, and the backward recomputes the attention
+probabilities from it in three launches:
+
+1. D = rowsum(dO · O), minus the gradient of the returned log-sum-exp if the caller used it.
+2. dK and dV: each workgroup owns 128 keys of one KV head and walks every query head of that head's group, so the
+   GQA sum over query heads stays in registers.
+3. dQ: each workgroup owns 128 queries of one head and walks the keys up to the diagonal.
+
+There are no atomics, so gradients are bitwise identical from run to run. The gradients of q, k, and v are BF16, with
+a relative RMS error of about 3·10⁻³ against an fp64 reference on Gaussian inputs. The backward kernels are a first
+version: they are not yet scheduled like the forward kernels.
 
 ## Performance
 
