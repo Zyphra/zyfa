@@ -1,7 +1,7 @@
 """Python interface to the ZYFA kernels, with the arguments of flash-attn's functions.
 
-The kernels are registered as the custom operator ``torch.ops.zyfa.fwd``, so ``torch.compile`` traces through them and
-calls can be captured in CUDA graphs.
+The kernels are registered as the custom operators ``torch.ops.zyfa.fwd`` and ``torch.ops.zyfa.bwd``, so
+``torch.compile`` traces through them and calls can be captured in CUDA graphs. BF16 calls are differentiable.
 """
 import glob
 import math
@@ -48,9 +48,22 @@ def _(q, k, v, scale, v_scale, return_lse, bshd, q_descale, k_descale, v_descale
     return out, q.new_empty(_lse_shape(q, bshd) if return_lse else 0, dtype=torch.float32)
 
 
+@torch.library.custom_op("zyfa::bwd", mutates_args=())
+def _bwd(dout: torch.Tensor, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, out: torch.Tensor,
+         lse: torch.Tensor, dlse: Optional[torch.Tensor], scale: float,
+         bshd: bool) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    dq, dk, dv = _C.bf16_bwd(dout, q, k, v, out, lse, dlse, scale, bshd)
+    return dq, dk, dv
+
+
+@_bwd.register_fake
+def _(dout, q, k, v, out, lse, dlse, scale, bshd):
+    return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+
+
 @torch.library.custom_op("zyfa::no_backward", mutates_args=())
 def _no_backward(grad: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
-    raise NotImplementedError("zyfa is forward only and has no backward pass")
+    raise NotImplementedError("zyfa has no backward pass for float8_e4m3fn inputs")
 
 
 @_no_backward.register_fake
@@ -59,13 +72,23 @@ def _(grad, like):
 
 
 def _setup_context(ctx, inputs, output):
-    ctx.save_for_backward(*inputs[:3])
+    q, k, v, scale, _, _, bshd = inputs[:7]
+    out, lse = output
+    ctx.scale, ctx.bshd = scale, bshd
+    ctx.fp8 = q.dtype == FP8
+    ctx.save_for_backward(q, k, v, out, lse)
 
 
 def _backward(ctx, dout, dlse):
-    # The gradients are ops that raise when they run (they take dout, so they stay in the backward graph), so
-    # torch.compile can trace a function whose backward is never called.
-    return (*(_no_backward(dout, x) for x in ctx.saved_tensors), None, None, None, None, None, None, None)
+    q, k, v, out, lse = ctx.saved_tensors
+    if ctx.fp8:
+        # The gradients are ops that raise when they run (they take dout, so they stay in the backward graph), so
+        # torch.compile can trace a function whose backward is never called.
+        return (*(_no_backward(dout, x) for x in (q, k, v)), None, None, None, None, None, None, None)
+    if lse.numel() == 0:
+        raise RuntimeError("zyfa's backward needs the forward's LSE: call the forward with gradients enabled")
+    dq, dk, dv = _bwd(dout, q, k, v, out, lse, dlse, ctx.scale, ctx.bshd)
+    return dq, dk, dv, None, None, None, None, None, None, None
 
 
 _fwd.register_autograd(_backward, setup_context=_setup_context)
@@ -74,7 +97,10 @@ _fwd.register_autograd(_backward, setup_context=_setup_context)
 def flash_attn_func(q, k, v, dropout_p=0.0, softmax_scale=None, causal=False, window_size=(-1, -1), softcap=0.0,
                     alibi_slopes=None, deterministic=False, return_attn_probs=False, *, return_lse=False,
                     q_descale=None, k_descale=None, v_descale=None, layout="bshd"):
-    """Causal attention forward pass with the arguments of ``flash_attn.flash_attn_func`` (flash-attn 2 order).
+    """Causal attention with the arguments of ``flash_attn.flash_attn_func`` (flash-attn 2 order).
+
+    BF16 calls are differentiable: the gradients of q, k, and v (and of the returned LSE, if it is used) come from
+    ``torch.ops.zyfa.bwd``. FP8 calls are forward only.
 
     Args:
         q: (batch, seqlen, nheads, d_qk), or (batch, nheads, seqlen, d_qk) with ``layout="bhsd"``.
@@ -121,6 +147,9 @@ def flash_attn_func(q, k, v, dropout_p=0.0, softmax_scale=None, causal=False, wi
         raise ValueError("descales apply to float8_e4m3fn inputs only")
 
     want_lse = return_lse or return_attn_probs
+    # The backward recomputes P from the LSE, so the forward returns it whenever a BF16 input needs a gradient.
+    kernel_lse = want_lse or (q.dtype != FP8 and torch.is_grad_enabled()
+                              and (q.requires_grad or k.requires_grad or v.requires_grad))
     sdim = 1 if bshd else 2
     s = q.shape[sdim]
     if s == 0:
@@ -131,7 +160,7 @@ def flash_attn_func(q, k, v, dropout_p=0.0, softmax_scale=None, causal=False, wi
         if pad:
             q, k, v = (torch.cat([x, x.new_zeros((*x.shape[:sdim], pad, *x.shape[sdim + 1:]))], sdim)
                        for x in (q, k, v))
-        out, lse = torch.ops.zyfa.fwd(q, k, v, scale, v_scale, want_lse, bshd, q_descale, k_descale, v_descale)
+        out, lse = torch.ops.zyfa.fwd(q, k, v, scale, v_scale, kernel_lse, bshd, q_descale, k_descale, v_descale)
         if pad:
             out = out.narrow(sdim, 0, s).contiguous()
             lse = lse.narrow(2, 0, s).contiguous() if want_lse else lse
